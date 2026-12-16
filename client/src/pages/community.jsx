@@ -1,29 +1,45 @@
 import React, { useState, useEffect } from "react";
-import { dummyPublishedImages } from "../assets/assets";
 import Loading from "./Loading";
 import { useAppContext } from "../context/AppContext";
 import toast from "react-hot-toast";
 
-const Community = () => {
-  const [images, setImages] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const {axios}=useAppContext()
+const COMMUNITY_CACHE_KEY = "tm_community_images";
 
- const fetchImages = async () => {
+function readCachedImages() {
   try {
-    const { data } = await axios.get('/api/user/published-images');
-
-    if (data.success) {
-      setImages(data.images);
-    } else {
-      toast.error(data.message);
-    }
-  } catch (error) {
-    toast.error(error.message);
+    const raw = sessionStorage.getItem(COMMUNITY_CACHE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
   }
+}
 
-  setLoading(false);
-};
+const Community = () => {
+  const cachedInitial = readCachedImages();
+  const [images, setImages] = useState(cachedInitial);
+  const [loading, setLoading] = useState(cachedInitial.length === 0);
+  const { axios } = useAppContext();
+
+  const fetchImages = async () => {
+    try {
+      const { data } = await axios.get("/api/user/published-images");
+
+      if (data.success) {
+        setImages(data.images);
+        try {
+          sessionStorage.setItem(COMMUNITY_CACHE_KEY, JSON.stringify(data.images));
+        } catch {
+          // Ignore storage quota errors
+        }
+      } else {
+        toast.error(data.message);
+      }
+    } catch (error) {
+      toast.error(error.message);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     fetchImages();
@@ -41,16 +57,19 @@ const Community = () => {
         <div className="flex flex-wrap max-sm:justify-center gap-5">
           {images.map((item, index) => (
             <a
-              key={index}
+              key={item.imageUrl || index}
               href={item.imageUrl}
               target="_blank"
+              rel="noopener noreferrer"
               className="relative group block rounded-lg overflow-hidden
                          border border-gray-200 dark:border-emerald-700
                          shadow-sm hover:shadow-md transition-shadow duration-300"
             >
               <img
                 src={item.imageUrl}
-                alt=""
+                alt="Community generated"
+                loading="lazy"
+                decoding="async"
                 className="w-full h-40 md:h-50 2xl:h-62 object-cover
                            group-hover:scale-105 transition-transform duration-300 ease-in-out"
               />
@@ -60,8 +79,7 @@ const Community = () => {
                            backdrop-blur text-white px-4 py-1 rounded-tl-xl opacity-0
                            group-hover:opacity-100 transition duration-300"
               >
-               Generated Image
-
+                Generated Image
               </p>
             </a>
           ))}
@@ -76,5 +94,3 @@ const Community = () => {
 };
 
 export default Community;
-
-// no change

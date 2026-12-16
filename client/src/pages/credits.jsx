@@ -1,54 +1,71 @@
 import React, { useEffect, useState } from "react";
-import { dummyPlans } from "../assets/assets";
 import Loading from "./Loading";
 import { useAppContext } from "../context/AppContext";
 import toast from "react-hot-toast";
 
+const PLANS_CACHE_KEY = "tm_credit_plans";
+
+function readCachedPlans() {
+  try {
+    const raw = sessionStorage.getItem(PLANS_CACHE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
 const Credits = () => {
-  const [plans, setPlans] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const {token,axios}=useAppContext()
+  const cachedInitial = readCachedPlans();
+  const [plans, setPlans] = useState(cachedInitial);
+  const [loading, setLoading] = useState(cachedInitial.length === 0);
+  const { token, axios } = useAppContext();
 
- const fetchPlans = async () => {
-  try {
-    const { data } = await axios.get('/api/credit/plan', {
-      headers: { Authorization: token }
-    });
+  const fetchPlans = async () => {
+    try {
+      const { data } = await axios.get("/api/credit/plan", {
+        headers: { Authorization: token },
+      });
 
-    if (data.success) {
-      setPlans(data.plans);
-    } else {
-      toast.error(data.message || 'Failed to fetch plans.');
+      if (data.success) {
+        setPlans(data.plans);
+        try {
+          sessionStorage.setItem(PLANS_CACHE_KEY, JSON.stringify(data.plans));
+        } catch {
+          // Ignore storage quota errors
+        }
+      } else {
+        toast.error(data.message || "Failed to fetch plans.");
+      }
+    } catch (error) {
+      toast.error(error.message);
+    } finally {
+      setLoading(false);
     }
-  } catch (error) {
-    toast.error(error.message);
-  }
-  setLoading(false)
-};
+  };
 
-const purchasePlan = async (planId) => {
-  try {
-    const { data } = await axios.post(
-      '/api/credit/purchase',
-      { planId },
-      { headers: { Authorization: token } }
-    );
+  const purchasePlan = async (planId) => {
+    try {
+      const { data } = await axios.post(
+        "/api/credit/purchase",
+        { planId },
+        { headers: { Authorization: token } }
+      );
 
-    if (data.success) {
-      window.location.href = data.url;
-    } else {
-      toast.error(data.message);
+      if (data.success) {
+        window.location.href = data.url;
+      } else {
+        toast.error(data.message);
+      }
+    } catch (error) {
+      toast.error(error.message);
     }
-  } catch (error) {
-    toast.error(error.message);
-  }
-};
+  };
 
   useEffect(() => {
     fetchPlans();
   }, []);
 
-  if (loading) return <loading />;
+  if (loading) return <Loading />;
 
   return (
     <div className="max-w-7xl h-screen overflow-y-scroll mx-auto px-4 sm:px-6 lg:px-8 py-12">
@@ -84,7 +101,12 @@ const purchasePlan = async (planId) => {
                 ))}
               </ul>
             </div>
-            <button onClick={()=>toast.promise(purchasePlan(plan._id),{loading:'Processing...'})} className="mt-6 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-medium py-2 rounded transition-colors cursor-pointer">
+            <button
+              onClick={() =>
+                toast.promise(purchasePlan(plan._id), { loading: "Processing..." })
+              }
+              className="mt-6 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-medium py-2 rounded transition-colors cursor-pointer"
+            >
               Buy Now
             </button>
           </div>
