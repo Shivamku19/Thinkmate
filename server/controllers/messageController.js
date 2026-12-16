@@ -6,13 +6,96 @@ import openai from "../configs/openai.js";
 import { performWebSearch } from "../services/searchService.js";
 import { requiresWebSearch, extractSearchKeywords } from "../utils/queryClassifier.js";
 import { buildSystemPrompt } from "../utils/promptBuilder.js";
+import { invalidateUserCache } from "../utils/userCache.js";
+
+const MAX_HISTORY_MESSAGES = 16;
+const MODEL_NAME = "openai/gpt-oss-20b";
+
+function sanitizeReplyContent(content) {
+  if (!content) return "";
+  return content
+    .replace(/^(\*\*ThinkMate\*\*|ThinkMate:|\*\*ThinkMate:\*\*)\s*\n*/i, "")
+    .trim();
+}
+
+function buildConversationHistory(messages, userPrompt) {
+  const history = (messages || [])
+    .filter((msg) => !msg.isImage)
+    .slice(-(MAX_HISTORY_MESSAGES - 1))
+    .map((msg) => ({
+      role: msg.role === "assistant" ? "assistant" : "user",
+      content: msg.content,
+    }));
+
+  history.push({ role: "user", content: userPrompt });
+  return history;
+}
+
+async function resolveChat({ chatId, userId, userName }) {
+  if (chatId) {
+    return Chat.findOne({ userId, _id: chatId }).select("name messages").lean();
+  }
+  const newChat = await Chat.create({
+    userId,
+    messages: [],
+    name: "New Chat",
+    userName,
+  });
+  return newChat.toObject();
+}
+
+async function generateChatTitle(prompt) {
+  try {
+    const titleResponse = await openai.chat.completions.create({
+      model: MODEL_NAME,
+      max_tokens: 20,
+      messages: [
+        {
+          role: "user",
+          content: `Generate a very short 3-4 word title for this prompt: "${prompt}". Only return the title, no quotes or extra text.`,
+        },
+      ],
+    });
+    const raw = titleResponse.choices?.[0]?.message?.content;
+    return raw ? raw.trim().replace(/^["']|["']$/g, "") : null;
+  } catch (err) {
+    console.error("Failed to generate title", err);
+    return null;
+  }
+}
+
+async function persistChatTurn({
+  chatId,
+  userId,
+  userMessage,
+  reply,
+  shouldGenerateTitle,
+  prompt,
+  creditCost,
+}) {
+  const [generatedTitle] = await Promise.all([
+    shouldGenerateTitle ? generateChatTitle(prompt) : Promise.resolve(null),
+    User.updateOne({ _id: userId }, { $inc: { credits: -creditCost } }),
+  ]);
+
+  invalidateUserCache(userId);
+
+  const updateOp = {
+    $push: { messages: { $each: [userMessage, reply] } },
+  };
+  if (generatedTitle) {
+    updateOp.$set = { name: generatedTitle };
+  }
+
+  await Chat.updateOne({ _id: chatId, userId }, updateOp);
+  return generatedTitle;
+}
 
 // Text-based AI Chat Message Controller
 export const textMessageController = async (req, res) => {
   try {
     const userId = req.user._id;
 
-    // check credits
     if (req.user.credits < 1) {
       return res.json({
         success: false,
@@ -21,8 +104,19 @@ export const textMessageController = async (req, res) => {
     }
 
     const { chatId, prompt, webSearch = "auto" } = req.body;
+    const shouldSearch = requiresWebSearch(prompt, webSearch);
+    const searchQuery = shouldSearch ? extractSearchKeywords(prompt) : "";
 
-    const chat = await Chat.findOne({ userId, _id: chatId });
+    // Run DB chat lookup/creation and live web search in parallel
+    const [chat, searchResults] = await Promise.all([
+      resolveChat({ chatId, userId, userName: req.user.name }),
+      shouldSearch
+        ? performWebSearch(searchQuery).catch((err) => {
+            console.error("Web search execution failed:", err);
+            return [];
+          })
+        : Promise.resolve([]),
+    ]);
 
     if (!chat) {
       return res
@@ -30,38 +124,15 @@ export const textMessageController = async (req, res) => {
         .json({ success: false, message: "Chat not found. Please start a new chat." });
     }
 
-    chat.messages.push({
+    const userMessage = {
       role: "user",
       content: prompt,
       timestamp: Date.now(),
       isImage: false,
-    });
-
-    // Determine if web search is needed to ground the answer and prevent hallucination
-    const shouldSearch = requiresWebSearch(prompt, webSearch);
-    let searchResults = [];
-    let searchQuery = "";
-
-    if (shouldSearch) {
-      searchQuery = extractSearchKeywords(prompt);
-      try {
-        searchResults = await performWebSearch(searchQuery);
-      } catch (searchErr) {
-        console.error("Web search execution failed:", searchErr);
-      }
-    }
+    };
 
     const isWebSearch = shouldSearch && searchResults.length > 0;
-
-    // Filter and format previous messages for the API (only text)
-    const conversationHistory = chat.messages
-      .filter((msg) => !msg.isImage)
-      .map((msg) => ({
-        role: msg.role === "assistant" ? "assistant" : "user",
-        content: msg.content,
-      }));
-
-    // Dynamic system prompt with real-time web grounding and temporal anchoring
+    const conversationHistory = buildConversationHistory(chat.messages, prompt);
     const systemPrompt = buildSystemPrompt({
       isWebSearch,
       searchResults,
@@ -69,7 +140,7 @@ export const textMessageController = async (req, res) => {
     });
 
     const response = await openai.chat.completions.create({
-      model: "openai/gpt-oss-20b",
+      model: MODEL_NAME,
       messages: [
         {
           role: "system",
@@ -80,9 +151,9 @@ export const textMessageController = async (req, res) => {
     });
 
     const { choices } = response;
-
     const reply = {
       ...choices[0].message,
+      content: sanitizeReplyContent(choices[0].message?.content),
       timestamp: Date.now(),
       isImage: false,
       isWebSearch,
@@ -90,44 +161,22 @@ export const textMessageController = async (req, res) => {
       sources: isWebSearch ? searchResults : [],
     };
 
-    // Sanitize output if model prepends nameplate
-    if (reply.content) {
-      reply.content = reply.content
-        .replace(/^(\*\*ThinkMate\*\*|ThinkMate:|\*\*ThinkMate:\*\*)\s*\n*/i, "")
-        .trim();
-    }
+    res.json({
+      success: true,
+      reply,
+      chatId: chat._id,
+      chatName: chat.name,
+    });
 
-    res.json({ success: true, reply });
-
-    if (chat.name === "New Chat") {
-      try {
-        const titleResponse = await openai.chat.completions.create({
-          model: "openai/gpt-oss-20b",
-          messages: [
-            {
-              role: "user",
-              content: `Generate a very short 3-4 word title for this prompt: "${prompt}". Only return the title, no quotes or extra text.`,
-            },
-          ],
-        });
-        if (
-          titleResponse.choices &&
-          titleResponse.choices[0] &&
-          titleResponse.choices[0].message
-        ) {
-          chat.name = titleResponse.choices[0].message.content
-            .trim()
-            .replace(/^["']|["']$/g, "");
-        }
-      } catch (err) {
-        console.error("Failed to generate title", err);
-      }
-    }
-
-    chat.messages.push(reply);
-    await chat.save();
-
-    await User.updateOne({ _id: userId }, { $inc: { credits: -1 } });
+    await persistChatTurn({
+      chatId: chat._id,
+      userId,
+      userMessage,
+      reply,
+      shouldGenerateTitle: chat.name === "New Chat",
+      prompt,
+      creditCost: 1,
+    });
   } catch (error) {
     console.error(error);
 
@@ -149,7 +198,6 @@ export const textMessageController = async (req, res) => {
 export const imageMessageController = async (req, res) => {
   try {
     const userId = req.user._id;
-    // check credits
     if (req.user.credits < 2) {
       return res.json({
         success: false,
@@ -157,8 +205,8 @@ export const imageMessageController = async (req, res) => {
       });
     }
     const { prompt, chatId, isPublished } = req.body;
-    //Find chat
-    const chat = await Chat.findOne({ userId, _id: chatId });
+
+    const chat = await resolveChat({ chatId, userId, userName: req.user.name });
 
     if (!chat) {
       return res
@@ -166,35 +214,24 @@ export const imageMessageController = async (req, res) => {
         .json({ success: false, message: "Chat not found. Please start a new chat." });
     }
 
-    // push user message
-    chat.messages.push({
+    const userMessage = {
       role: "user",
       content: prompt,
       timestamp: Date.now(),
       isImage: false,
-    });
+    };
 
-    // Encode the prompt
     const encodedPrompt = encodeURIComponent(prompt);
-
-    // Construct image generation URL (using a synchronous free API to prevent async HTML issues)
     const generatedImageUrl = `https://image.pollinations.ai/prompt/${encodedPrompt}?nologo=true`;
-    console.log("Generated URL:", generatedImageUrl);
 
-    // Trigger generation and wait for the image buffer
     const aiImageResponse = await axios.get(generatedImageUrl, {
       responseType: "arraybuffer",
+      timeout: 30000,
     });
 
-    // Convert to Base64
-    const base64Image = `data:image/jpeg;base64,${Buffer.from(
-      aiImageResponse.data,
-      "binary"
-    ).toString("base64")}`;
-
-    // Upload the valid image to ImageKit Media Library
+    // Upload raw binary Buffer directly to avoid base64 encoding overhead
     const uploadResponse = await imagekit.upload({
-      file: base64Image,
+      file: Buffer.from(aiImageResponse.data),
       fileName: `${Date.now()}.jpg`,
       folder: "thinkmate",
     });
@@ -207,37 +244,22 @@ export const imageMessageController = async (req, res) => {
       isPublished,
     };
 
-    res.json({ success: true, reply });
+    res.json({
+      success: true,
+      reply,
+      chatId: chat._id,
+      chatName: chat.name,
+    });
 
-    if (chat.name === "New Chat") {
-      try {
-        const titleResponse = await openai.chat.completions.create({
-          model: "openai/gpt-oss-20b",
-          messages: [
-            {
-              role: "user",
-              content: `Generate a very short 3-4 word title for this prompt: "${prompt}". Only return the title, no quotes or extra text.`,
-            },
-          ],
-        });
-        if (
-          titleResponse.choices &&
-          titleResponse.choices[0] &&
-          titleResponse.choices[0].message
-        ) {
-          chat.name = titleResponse.choices[0].message.content
-            .trim()
-            .replace(/^["']|["']$/g, "");
-        }
-      } catch (err) {
-        console.error("Failed to generate title", err);
-      }
-    }
-
-    chat.messages.push(reply);
-    await chat.save();
-
-    await User.updateOne({ _id: userId }, { $inc: { credits: -2 } });
+    await persistChatTurn({
+      chatId: chat._id,
+      userId,
+      userMessage,
+      reply,
+      shouldGenerateTitle: chat.name === "New Chat",
+      prompt,
+      creditCost: 2,
+    });
   } catch (error) {
     console.log("========== IMAGE ERROR ==========");
     console.log("Status:", error.response?.status);
