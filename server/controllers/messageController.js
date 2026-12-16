@@ -194,6 +194,177 @@ export const textMessageController = async (req, res) => {
   }
 };
 
+// Real-time SSE Streaming Text Message Controller (dramatically lowers TTFT)
+export const streamTextMessageController = async (req, res) => {
+  const userId = req.user._id;
+
+  if (req.user.credits < 1) {
+    return res.json({
+      success: false,
+      message: "you don't have enough credits to use this fetaure",
+    });
+  }
+
+  const { chatId, prompt, webSearch = "auto" } = req.body;
+  if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: "Prompt is required",
+    });
+  }
+
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  let clientClosed = false;
+  const abortController = new AbortController();
+
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort();
+    }
+  });
+
+  const sendEvent = (event, data) => {
+    if (!clientClosed && !res.writableEnded) {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
+  };
+
+  try {
+    const shouldSearch = requiresWebSearch(prompt, webSearch);
+    const searchQuery = shouldSearch ? extractSearchKeywords(prompt) : "";
+
+    sendEvent("status", { stage: shouldSearch ? "searching" : "generating" });
+
+    const [chat, searchResults] = await Promise.all([
+      resolveChat({ chatId, userId, userName: req.user.name }),
+      shouldSearch
+        ? performWebSearch(searchQuery).catch((err) => {
+            console.error("Web search execution failed:", err);
+            return [];
+          })
+        : Promise.resolve([]),
+    ]);
+
+    if (!chat) {
+      sendEvent("error", { message: "Chat not found. Please start a new chat." });
+      return res.end();
+    }
+
+    const isWebSearch = shouldSearch && searchResults.length > 0;
+
+    sendEvent("meta", {
+      chatId: chat._id,
+      chatName: chat.name,
+      isWebSearch,
+      searchQuery: isWebSearch ? searchQuery : undefined,
+      sources: isWebSearch ? searchResults : [],
+    });
+
+    if (shouldSearch) {
+      sendEvent("status", { stage: "generating" });
+    }
+
+    const conversationHistory = buildConversationHistory(chat.messages, prompt);
+    const systemPrompt = buildSystemPrompt({
+      isWebSearch,
+      searchResults,
+      searchQuery,
+    });
+
+    const stream = await openai.chat.completions.create(
+      {
+        model: MODEL_NAME,
+        stream: true,
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...conversationHistory,
+        ],
+      },
+      { signal: abortController.signal }
+    );
+
+    let fullContent = "";
+    let fullReasoning = "";
+
+    for await (const chunk of stream) {
+      if (clientClosed) break;
+      const deltaObj = chunk.choices?.[0]?.delta;
+      if (!deltaObj) continue;
+
+      const reasoningDelta = deltaObj.reasoning || deltaObj.reasoning_content || "";
+      if (reasoningDelta) {
+        fullReasoning += reasoningDelta;
+        sendEvent("reasoning", { delta: reasoningDelta });
+      }
+
+      if (deltaObj.content) {
+        fullContent += deltaObj.content;
+        sendEvent("delta", { delta: deltaObj.content });
+      }
+    }
+
+    if (clientClosed) {
+      return res.end();
+    }
+
+    const sanitizedContent = sanitizeReplyContent(fullContent);
+    const reply = {
+      role: "assistant",
+      content: sanitizedContent,
+      ...(fullReasoning ? { reasoning: fullReasoning } : {}),
+      timestamp: Date.now(),
+      isImage: false,
+      isWebSearch,
+      searchQuery: isWebSearch ? searchQuery : undefined,
+      sources: isWebSearch ? searchResults : [],
+    };
+
+    sendEvent("done", {
+      reply,
+      chatId: chat._id,
+      chatName: chat.name,
+    });
+    res.end();
+
+    const userMessage = {
+      role: "user",
+      content: prompt,
+      timestamp: Date.now(),
+      isImage: false,
+    };
+
+    await persistChatTurn({
+      chatId: chat._id,
+      userId,
+      userMessage,
+      reply,
+      shouldGenerateTitle: chat.name === "New Chat",
+      prompt,
+      creditCost: 1,
+    });
+  } catch (error) {
+    if (error.name === "AbortError" || clientClosed) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    console.error("Stream error:", error);
+    const message =
+      error.status === 429
+        ? "Rate limit exceeded. Please wait a moment and try again."
+        : error.message || "Something went wrong.";
+
+    sendEvent("error", { message, status: error.status || 500 });
+    if (!res.writableEnded) res.end();
+  }
+};
+
 // Image Generation message controller
 export const imageMessageController = async (req, res) => {
   try {
