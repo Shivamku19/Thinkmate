@@ -1,12 +1,23 @@
-import React, { useState } from "react";
+import React, { useDeferredValue, useMemo, useState } from "react";
 import { useAppContext } from "../context/AppContext";
 import { assets } from "../assets/assets";
 import { formatRelativeTime } from "../utils/time";
 import toast from "react-hot-toast";
 
 const Sidebar = ({isMenuOpen,setIsMenuOpen}) => {
-  const { chats, setSelectedChat, theme, setTheme, user,navigate,createNewChat,axios,setChats,fetchUsersChats,setToken,token } = useAppContext();
+  const { chats, selectedChat, setSelectedChat, selectChat, chatCacheRef, theme, setTheme, user,navigate,createNewChat,axios,setChats,setToken,token } = useAppContext();
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
+
+  const filteredChats = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
+    if (!q) return chats;
+    return chats.filter((chat) =>
+      chat.messages?.[0]
+        ? chat.messages[0].content.toLowerCase().includes(q)
+        : (chat.name || "").toLowerCase().includes(q)
+    );
+  }, [chats, deferredSearch]);
 
   const logout = ()=>{
     localStorage.removeItem('token')
@@ -15,7 +26,6 @@ const Sidebar = ({isMenuOpen,setIsMenuOpen}) => {
   }
 
   const deleteChat = async (e, chatId) => {
-  try {
     e.stopPropagation();
 
     const confirm = window.confirm(
@@ -24,27 +34,35 @@ const Sidebar = ({isMenuOpen,setIsMenuOpen}) => {
 
     if (!confirm) return;
 
-    const { data } = await axios.post(
-      "/api/chat/delete",
-      { chatId },
-      {
-        headers: {
-          Authorization: token,
-        },
-      }
-    );
-
-    if (data.success) {
-      setChats((prev) => prev.filter((chat) => chat._id !== chatId));
-
-      await fetchUsersChats();
-
-      toast.success(data.message);
+    const previousChats = chats;
+    setChats((prev) => prev.filter((chat) => chat._id !== chatId));
+    chatCacheRef.current.delete(chatId);
+    if (selectedChat?._id === chatId) {
+      setSelectedChat(null);
     }
-  } catch (error) {
-    toast.error(error.message);
-  }
-};
+
+    try {
+      const { data } = await axios.post(
+        "/api/chat/delete",
+        { chatId },
+        {
+          headers: {
+            Authorization: token,
+          },
+        }
+      );
+
+      if (data.success) {
+        toast.success(data.message);
+      } else {
+        setChats(previousChats);
+        toast.error(data.message || "Failed to delete chat");
+      }
+    } catch (error) {
+      setChats(previousChats);
+      toast.error(error.message);
+    }
+  };
 
   return (
     <div
@@ -96,17 +114,9 @@ const Sidebar = ({isMenuOpen,setIsMenuOpen}) => {
 )}
 
 <div className="flex-1 overflow-y-scroll mt-3 text-sm space-y-3">
-  {chats
-    .filter((chat) =>
-      chat.messages[0]
-        ? chat.messages[0]?.content
-            .toLowerCase()
-            .includes(search.toLowerCase())
-        : chat.name.toLowerCase().includes(search.toLowerCase())
-    )
-    .map((chat) => (
+  {filteredChats.map((chat) => (
       <div
-        onClick={()=>{navigate('/');setSelectedChat(chat); setIsMenuOpen(false)}}
+        onClick={()=>{navigate('/');selectChat(chat); setIsMenuOpen(false)}}
         key={chat._id}
         className="p-2 px-4 dark:bg-[#064E3B]/10 border border-gray-300 dark:border-[#059669]/15 rounded-md cursor-pointer flex justify-between group"
       >
