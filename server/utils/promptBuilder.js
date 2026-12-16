@@ -3,15 +3,28 @@
  * Anchors temporal awareness and injects strict anti-hallucination instructions.
  */
 
-export function buildSystemPrompt({ isWebSearch = false, searchResults = [], searchQuery = "" } = {}) {
+let cachedDateKey = "";
+let cachedDateFormatted = "";
+let cachedYear = 0;
+
+function getTodayFormatted() {
   const now = new Date();
-  const currentDateFormatted = now.toLocaleDateString("en-US", {
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
-  const currentYear = now.getFullYear();
+  const key = `${now.getUTCFullYear()}-${now.getUTCMonth()}-${now.getUTCDate()}`;
+  if (key !== cachedDateKey) {
+    cachedDateKey = key;
+    cachedDateFormatted = now.toLocaleDateString("en-US", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    });
+    cachedYear = now.getFullYear();
+  }
+  return { currentDateFormatted: cachedDateFormatted, currentYear: cachedYear };
+}
+
+export function buildSystemPrompt({ isWebSearch = false, searchResults = [], searchQuery = "" } = {}) {
+  const { currentDateFormatted, currentYear } = getTodayFormatted();
 
   let basePrompt = `You are ThinkMate, a highly intelligent, truthful, and helpful AI assistant modeled after ChatGPT.
 Today's actual real-world date is ${currentDateFormatted} (Year: ${currentYear}).
