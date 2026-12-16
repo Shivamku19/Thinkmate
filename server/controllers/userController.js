@@ -13,7 +13,7 @@ export const registerUser = async (req, res) => {
   const { name, email, password } = req.body;
 
   try {
-    const userExists = await User.findOne({ email });
+    const userExists = await User.exists({ email });
 
     if (userExists) {
       return res.json({ success: false, message: "User already exists" });
@@ -32,7 +32,7 @@ export const loginUser = async (req, res) => {
   const { email, password } = req.body;
 
   try {
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email }).select("password").lean();
 
     if (user) {
       const isMatch = await bcrypt.compare(password, user.password);
@@ -80,6 +80,12 @@ export const getUser = async (req, res) => {
 export const getPublishedImages = async (req, res) => {
   try {
     const publishedImageMessages = await Chat.aggregate([
+      {
+        $match: {
+          "messages.isImage": true,
+          "messages.isPublished": true,
+        },
+      },
       { $unwind: "$messages" },
       {
         $match: {
@@ -87,6 +93,8 @@ export const getPublishedImages = async (req, res) => {
           "messages.isPublished": true,
         },
       },
+      { $sort: { "messages.timestamp": -1 } },
+      { $limit: 50 },
       {
         $project: {
           _id: 0,
@@ -96,12 +104,10 @@ export const getPublishedImages = async (req, res) => {
       },
     ]);
 
-    // 👇 Add this line
-    console.log("Published Images:", publishedImageMessages);
-
+    res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=120");
     res.json({
       success: true,
-      images: publishedImageMessages.reverse(),
+      images: publishedImageMessages,
     });
   } catch (error) {
     return res.json({

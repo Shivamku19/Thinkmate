@@ -1,6 +1,7 @@
 import Stripe from "stripe";
 import Transaction from "../models/Transaction.js";
 import User from "../models/user.js";
+import { invalidateUserCache } from "../utils/userCache.js";
 
 export const stripeWebhooks = async (request,response)=>{
   const stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
@@ -29,12 +30,16 @@ switch (event.type) {
     if(appId==='gpt'){
       const transaction= await Transaction.findOne({_id:transactionId,isPaid:false})
 
-      // update credits in user account
-      await User.updateOne({_id:transaction.userId},{$inc:{credits:transaction.credits}})
+      if (!transaction) {
+        return response.json({received:true,message:"Transaction already processed or not found"})
+      }
 
-      // update credits Payment status
-      transaction.isPaid=true;
-      await transaction.save();
+      // update credits in user account and mark paid concurrently
+      await Promise.all([
+        User.updateOne({_id:transaction.userId},{$inc:{credits:transaction.credits}}),
+        Transaction.updateOne({_id:transaction._id},{$set:{isPaid:true}})
+      ])
+      invalidateUserCache(transaction.userId)
 
     }else{
       return response.json({received:true,message:"Ignored event:Invalid app"})

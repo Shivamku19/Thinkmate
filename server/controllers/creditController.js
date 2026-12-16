@@ -45,6 +45,7 @@ const plans = [
 // API Controller for getting all plans
 export const getPlans = async (req, res) => {
   try {
+    res.set("Cache-Control", "public, max-age=3600");
     res.json({ success: true, plans });
   } catch (error) {
     res.json({ success: false, message: error.message });
