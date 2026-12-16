@@ -10,39 +10,46 @@ const SEARCH_STATUS_STEPS = [
   'Synthesizing grounded response...',
 ];
 
+const SERVER_URL = import.meta.env.VITE_SERVER_URL || '';
+
 const ChatBox = () => {
   const containerRef = useRef(null);
+  const abortControllerRef = useRef(null);
+  const isStreamingRef = useRef(false);
+  const scrollRafRef = useRef(null);
 
   const {
     selectedChat,
-    theme,
     user,
     axios,
     token,
     setUser,
+    setChats,
     setSelectedChat,
-    fetchUsersChats,
+    cacheFullChat,
   } = useAppContext();
+
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
   const [loadingStepIndex, setLoadingStepIndex] = useState(0);
+  const [streamStage, setStreamStage] = useState('');
 
   const [prompt, setPrompt] = useState('');
   const [mode, setMode] = useState('text');
   const [isPublished, setIsPublished] = useState(false);
   const [webSearchMode, setWebSearchMode] = useState('auto'); // 'auto' | 'enabled' | 'disabled'
 
-  // Animate search status steps while loading
+  // Animate fallback status steps when waiting on image gen or before SSE events arrive
   useEffect(() => {
     let interval;
-    if (loading) {
+    if (loading && !streamStage) {
       setLoadingStepIndex(0);
       interval = setInterval(() => {
         setLoadingStepIndex((prev) => (prev + 1) % SEARCH_STATUS_STEPS.length);
       }, 1600);
     }
     return () => clearInterval(interval);
-  }, [loading]);
+  }, [loading, streamStage]);
 
   const toggleWebSearch = () => {
     setWebSearchMode((prev) => {
@@ -59,111 +66,296 @@ const ChatBox = () => {
     });
   };
 
-  const onSubmit = async (e) => {
-    try {
-      e.preventDefault();
+  const syncNewOrUpdatedChat = (chatId, chatName, updatedMessages) => {
+    const updatedChat = {
+      ...(selectedChat && selectedChat._id === chatId ? selectedChat : {}),
+      _id: chatId,
+      name: chatName || selectedChat?.name || 'New Chat',
+      messages: updatedMessages,
+      updatedAt: new Date().toISOString(),
+    };
 
-      if (!user) return toast('Login to send message');
+    cacheFullChat(updatedChat);
+    setSelectedChat(updatedChat);
+    setChats((prev) => {
+      const exists = prev.some((c) => c._id === chatId);
+      const summaryChat = {
+        ...updatedChat,
+        messages: updatedMessages.slice(0, 1),
+      };
+      if (exists) {
+        return [
+          summaryChat,
+          ...prev.filter((c) => c._id !== chatId),
+        ];
+      }
+      return [summaryChat, ...prev];
+    });
+  };
 
-      setLoading(true);
+  const handleStopStream = () => {
+    abortControllerRef.current?.abort();
+  };
 
-      const promptCopy = prompt;
+  const handleTextStream = async (promptCopy, currentChatId, baseMessages) => {
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    isStreamingRef.current = true;
 
-      setPrompt('');
+    const streamId = `stream-${Date.now()}`;
+    let hasAssistantBubble = false;
+    let resolvedChatId = currentChatId;
+    let resolvedChatName = selectedChat?.name || 'New Chat';
+    let streamedContent = '';
+    let streamedReasoning = '';
+    let streamMeta = { isWebSearch: false, searchQuery: undefined, sources: [] };
+    let finalReply = null;
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'user',
-          content: promptCopy,
-          timestamp: Date.now(),
-          isImage: false,
-        },
-      ]);
-
-      let currentChatId = selectedChat?._id;
-
-      if (!currentChatId) {
-        const { data: createData } = await axios.get('/api/chat/create', {
-          headers: { Authorization: token },
-        });
-        if (createData.success && createData.chat) {
-          currentChatId = createData.chat._id;
-
-          // Inject the user's message so the useEffect doesn't clear it
-          createData.chat.messages = [
+    const upsertAssistantMessage = (patch) => {
+      setMessages((prev) => {
+        if (!hasAssistantBubble) {
+          hasAssistantBubble = true;
+          return [
+            ...prev,
             {
-              role: 'user',
-              content: promptCopy,
+              _streamId: streamId,
+              role: 'assistant',
+              content: '',
               timestamp: Date.now(),
               isImage: false,
+              ...streamMeta,
+              ...patch,
             },
           ];
+        }
+        const next = [...prev];
+        const idx = next.findIndex((m) => m._streamId === streamId);
+        if (idx !== -1) {
+          next[idx] = { ...next[idx], ...patch };
+        }
+        return next;
+      });
+    };
 
-          setSelectedChat(createData.chat);
-          fetchUsersChats();
-        } else {
-          toast.error('Failed to create chat');
-          setLoading(false);
-          return;
+    try {
+      const response = await fetch(`${SERVER_URL}/api/message/text/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: token,
+        },
+        body: JSON.stringify({
+          chatId: currentChatId || undefined,
+          prompt: promptCopy,
+          webSearch: webSearchMode,
+        }),
+        signal: controller.signal,
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('text/event-stream')) {
+        const data = await response.json();
+        toast.error(data.message || 'Request failed');
+        setPrompt(promptCopy);
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      const processEventBlock = (block) => {
+        const lines = block.split('\n');
+        let eventName = 'message';
+        let dataLine = '';
+
+        for (const line of lines) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLine += line.slice(5).trim();
+          }
+        }
+
+        if (!dataLine) return;
+        const payload = JSON.parse(dataLine);
+
+        if (eventName === 'status') {
+          setStreamStage(payload.stage || '');
+        } else if (eventName === 'meta') {
+          resolvedChatId = payload.chatId || resolvedChatId;
+          resolvedChatName = payload.chatName || resolvedChatName;
+          streamMeta = {
+            isWebSearch: Boolean(payload.isWebSearch),
+            searchQuery: payload.searchQuery,
+            sources: payload.sources || [],
+          };
+          if (streamMeta.sources.length > 0) {
+            upsertAssistantMessage(streamMeta);
+          }
+        } else if (eventName === 'reasoning') {
+          streamedReasoning += payload.delta || '';
+          upsertAssistantMessage({ reasoning: streamedReasoning });
+        } else if (eventName === 'delta') {
+          streamedContent += payload.delta || '';
+          upsertAssistantMessage({ content: streamedContent });
+        } else if (eventName === 'done') {
+          finalReply = payload.reply;
+          resolvedChatId = payload.chatId || resolvedChatId;
+          resolvedChatName = payload.chatName || resolvedChatName;
+          upsertAssistantMessage({ ...finalReply, _streamId: undefined });
+        } else if (eventName === 'error') {
+          throw new Error(payload.message || 'Streaming error');
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() || '';
+
+        for (const evt of events) {
+          if (evt.trim()) processEventBlock(evt);
         }
       }
 
-      const { data } = await axios.post(
-        `/api/message/${mode}`,
-        {
-          chatId: currentChatId,
-          prompt: promptCopy,
-          isPublished,
-          webSearch: webSearchMode,
-        },
-        {
-          headers: {
-            Authorization: token,
-          },
-        }
-      );
+      if (buffer.trim()) {
+        processEventBlock(buffer);
+      }
 
-      if (data.success) {
-        setMessages((prev) => [...prev, data.reply]);
-        // decrease credits updated
-        if (mode === 'image') {
-          setUser((prev) => ({ ...prev, credits: prev.credits - 2 }));
-        } else {
-          setUser((prev) => ({ ...prev, credits: prev.credits - 1 }));
-        }
-      } else {
-        toast.error(data.message);
-        setPrompt(promptCopy);
+      if (finalReply && resolvedChatId) {
+        setUser((prev) => ({ ...prev, credits: prev.credits - 1 }));
+        syncNewOrUpdatedChat(resolvedChatId, resolvedChatName, [
+          ...baseMessages,
+          finalReply,
+        ]);
       }
     } catch (error) {
-      console.log('Error:', error);
-      console.log('Status:', error.response?.status);
-      console.log('Response:', error.response?.data);
+      if (error.name === 'AbortError') {
+        toast('Generation stopped');
+      } else {
+        toast.error(error.message || 'Something went wrong.');
+        if (!streamedContent) {
+          setMessages((prev) => prev.filter((m) => m._streamId !== streamId));
+        }
+      }
+    } finally {
+      isStreamingRef.current = false;
+      abortControllerRef.current = null;
+    }
+  };
 
+  const onSubmit = async (e) => {
+    e.preventDefault();
+    if (loading) {
+      handleStopStream();
+      return;
+    }
+
+    if (!user) return toast('Login to send message');
+
+    const promptCopy = prompt.trim();
+    if (!promptCopy) return;
+
+    setLoading(true);
+    setStreamStage('');
+    setPrompt('');
+
+    const userMessage = {
+      role: 'user',
+      content: promptCopy,
+      timestamp: Date.now(),
+      isImage: false,
+    };
+
+    const nextMessagesWithUser = [...messages, userMessage];
+    setMessages(nextMessagesWithUser);
+
+    const currentChatId = selectedChat?._id;
+
+    try {
+      if (mode === 'text') {
+        await handleTextStream(promptCopy, currentChatId, nextMessagesWithUser);
+      } else {
+        const { data } = await axios.post(
+          '/api/message/image',
+          {
+            chatId: currentChatId || undefined,
+            prompt: promptCopy,
+            isPublished,
+          },
+          {
+            headers: { Authorization: token },
+            timeout: 60000,
+          }
+        );
+
+        if (data.success) {
+          const updatedMessages = [...nextMessagesWithUser, data.reply];
+          setMessages(updatedMessages);
+          if (data.chatId) {
+            syncNewOrUpdatedChat(data.chatId, data.chatName, updatedMessages);
+          }
+          setUser((prev) => ({ ...prev, credits: prev.credits - 2 }));
+        } else {
+          toast.error(data.message);
+          setPrompt(promptCopy);
+        }
+      }
+    } catch (error) {
       toast.error(error.response?.data?.message || error.message);
     } finally {
-      setPrompt('');
       setLoading(false);
+      setStreamStage('');
     }
   };
 
   useEffect(() => {
+    if (isStreamingRef.current) return;
     if (selectedChat) {
-      setMessages(selectedChat.messages);
+      setMessages(selectedChat.messages || []);
     } else {
       setMessages([]);
     }
   }, [selectedChat]);
 
   useEffect(() => {
-    if (containerRef.current) {
+    if (!containerRef.current) return;
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+
+    scrollRafRef.current = requestAnimationFrame(() => {
+      if (!containerRef.current) return;
       containerRef.current.scrollTo({
         top: containerRef.current.scrollHeight,
-        behavior: 'smooth',
+        behavior: isStreamingRef.current ? 'auto' : 'smooth',
       });
-    }
+    });
+
+    return () => {
+      if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+    };
   }, [messages]);
+
+  const statusText =
+    mode === 'image'
+      ? 'Creating your image...'
+      : streamStage === 'searching'
+      ? 'Searching the live web for verified data...'
+      : streamStage === 'generating'
+      ? 'Generating response...'
+      : webSearchMode === 'disabled'
+      ? 'Thinking...'
+      : SEARCH_STATUS_STEPS[loadingStepIndex];
+
+  const showPendingSpinner =
+    loading &&
+    (messages.length === 0 ||
+      messages[messages.length - 1]?.role !== 'assistant' ||
+      (!messages[messages.length - 1]?.content &&
+        !messages[messages.length - 1]?.reasoning));
 
   return (
     <div className="flex-1 flex flex-col justify-between m-5 md:m-10 xl:mx-30 max-md:mt-14">
@@ -189,9 +381,9 @@ const ChatBox = () => {
         {messages.length > 0 && (
           <div className="w-full max-w-3xl mx-auto flex flex-col px-3 md:px-14 lg:px-0">
             {messages.map((message, index) => (
-              <Message key={index} message={message} />
+              <Message key={message._id || message._streamId || index} message={message} />
             ))}
-            {loading && (
+            {showPendingSpinner && (
               <div className="flex items-start my-6 relative">
                 <div className="hidden md:block absolute -left-14 top-0">
                   <img
@@ -221,13 +413,7 @@ const ChatBox = () => {
                       <circle cx="12" cy="12" r="10" strokeOpacity="0.25" />
                       <path d="M12 2a10 10 0 0 1 10 10" />
                     </svg>
-                    <span>
-                      {mode === 'image'
-                        ? 'Creating your image...'
-                        : webSearchMode === 'disabled'
-                        ? 'Thinking...'
-                        : SEARCH_STATUS_STEPS[loadingStepIndex]}
-                    </span>
+                    <span>{statusText}</span>
                   </div>
                   <div className="flex items-center gap-1.5 pl-0.5">
                     <div className="w-2 h-2 rounded-full bg-emerald-500 animate-bounce"></div>
@@ -326,14 +512,19 @@ const ChatBox = () => {
               : 'Ask anything or search current facts...'
           }
           className="flex-1 w-full text-sm outline-none bg-transparent"
-          required
+          required={!loading}
         />
 
-        <button disabled={loading} type="submit" className="shrink-0">
+        <button
+          type={loading ? 'button' : 'submit'}
+          onClick={loading ? handleStopStream : undefined}
+          title={loading ? 'Stop generating' : 'Send message'}
+          className="shrink-0"
+        >
           <img
             src={loading ? assets.stop_icon : assets.send_icon}
             className="w-8 cursor-pointer"
-            alt=""
+            alt={loading ? 'Stop' : 'Send'}
           />
         </button>
       </form>
