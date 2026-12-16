@@ -4,6 +4,41 @@
  * and prevent hallucinations on current, temporal, or factual queries.
  */
 
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_SEARCH_CACHE_SIZE = 200;
+const searchCache = new Map();
+const inFlightSearches = new Map();
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 3000) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  return fetch(url, { ...options, signal });
+}
+
+function getCachedSearch(cacheKey) {
+  const entry = searchCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    searchCache.delete(cacheKey);
+    return null;
+  }
+  // Refresh LRU order
+  searchCache.delete(cacheKey);
+  searchCache.set(cacheKey, entry);
+  return entry.results;
+}
+
+function setCachedSearch(cacheKey, results) {
+  if (!Array.isArray(results) || results.length === 0) return;
+  if (searchCache.size >= MAX_SEARCH_CACHE_SIZE) {
+    const oldestKey = searchCache.keys().next().value;
+    if (oldestKey !== undefined) searchCache.delete(oldestKey);
+  }
+  searchCache.set(cacheKey, {
+    results,
+    expiresAt: Date.now() + SEARCH_CACHE_TTL_MS,
+  });
+}
+
 /**
  * Clean raw HTML tags and common HTML entities from scraped snippets/titles
  */
@@ -49,7 +84,7 @@ function extractTargetUrl(rawUrl) {
  */
 export async function searchDuckDuckGoLite(query, maxResults = 5) {
   try {
-    const response = await fetch("https://lite.duckduckgo.com/lite/", {
+    const response = await fetchWithTimeout("https://lite.duckduckgo.com/lite/", {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -60,7 +95,7 @@ export async function searchDuckDuckGoLite(query, maxResults = 5) {
         "Accept-Language": "en-US,en;q=0.9",
       },
       body: `q=${encodeURIComponent(query)}`,
-    });
+    }, 3000);
 
     if (!response.ok) {
       console.warn(`DuckDuckGo Lite returned HTTP status ${response.status}`);
@@ -119,11 +154,11 @@ export async function searchDuckDuckGoInstant(query) {
     const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(
       query
     )}&format=json&no_html=1&skip_disambig=1`;
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       headers: {
         "User-Agent": "ThinkMate-AI/1.0",
       },
-    });
+    }, 2500);
 
     if (!response.ok) return [];
 
@@ -167,11 +202,11 @@ export async function searchWikipedia(query, maxResults = 3) {
     const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
       query
     )}&utf8=&format=json`;
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       headers: {
         "User-Agent": "ThinkMate-AI-Assistant/1.0",
       },
-    });
+    }, 2500);
 
     if (!response.ok) return [];
 
@@ -200,7 +235,7 @@ export async function searchTavily(query, maxResults = 5) {
   if (!apiKey) return null;
 
   try {
-    const response = await fetch("https://api.tavily.com/search", {
+    const response = await fetchWithTimeout("https://api.tavily.com/search", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -212,7 +247,7 @@ export async function searchTavily(query, maxResults = 5) {
         include_answer: false,
         max_results: maxResults,
       }),
-    });
+    }, 3500);
 
     if (!response.ok) return null;
 
@@ -233,41 +268,64 @@ export async function searchTavily(query, maxResults = 5) {
 
 /**
  * Main Web Search Orchestrator
- * Runs primary search with fallback mechanisms and deduplication.
+ * Runs primary search with TTL caching, in-flight request coalescing, fallback mechanisms, and deduplication.
  */
 export async function performWebSearch(query, options = {}) {
   const maxResults = options.maxResults || 5;
+  const normalizedQuery = (query || "").trim().toLowerCase();
+  if (!normalizedQuery) return [];
 
-  // 1. Try Tavily if configured
-  const tavilyResults = await searchTavily(query, maxResults);
-  if (tavilyResults && tavilyResults.length > 0) {
-    return tavilyResults;
+  const cacheKey = `${normalizedQuery}::${maxResults}`;
+  const cached = getCachedSearch(cacheKey);
+  if (cached) {
+    return cached;
   }
 
-  // 2. Try primary DuckDuckGo Lite search
-  let results = await searchDuckDuckGoLite(query, maxResults);
-
-  // 3. If DDG Lite gave fewer than 2 results, supplement with Instant Answer and Wikipedia
-  if (results.length < 2) {
-    const [instantResults, wikiResults] = await Promise.all([
-      searchDuckDuckGoInstant(query),
-      searchWikipedia(query, 2),
-    ]);
-    results = [...results, ...instantResults, ...wikiResults];
+  if (inFlightSearches.has(cacheKey)) {
+    return inFlightSearches.get(cacheKey);
   }
 
-  // Deduplicate by URL
-  const seenUrls = new Set();
-  const uniqueResults = [];
-
-  for (const item of results) {
-    const normalizedUrl = (item.url || "").toLowerCase().replace(/\/$/, "");
-    if (normalizedUrl && !seenUrls.has(normalizedUrl)) {
-      seenUrls.add(normalizedUrl);
-      uniqueResults.push(item);
+  const searchPromise = (async () => {
+    // 1. Try Tavily if configured
+    const tavilyResults = await searchTavily(query, maxResults);
+    if (tavilyResults && tavilyResults.length > 0) {
+      setCachedSearch(cacheKey, tavilyResults);
+      return tavilyResults;
     }
-    if (uniqueResults.length >= maxResults) break;
-  }
 
-  return uniqueResults;
+    // 2. Try primary DuckDuckGo Lite search
+    let results = await searchDuckDuckGoLite(query, maxResults);
+
+    // 3. If DDG Lite gave fewer than 2 results, supplement with Instant Answer and Wikipedia
+    if (results.length < 2) {
+      const [instantResults, wikiResults] = await Promise.all([
+        searchDuckDuckGoInstant(query),
+        searchWikipedia(query, 2),
+      ]);
+      results = [...results, ...instantResults, ...wikiResults];
+    }
+
+    // Deduplicate by URL
+    const seenUrls = new Set();
+    const uniqueResults = [];
+
+    for (const item of results) {
+      const normalizedUrl = (item.url || "").toLowerCase().replace(/\/$/, "");
+      if (normalizedUrl && !seenUrls.has(normalizedUrl)) {
+        seenUrls.add(normalizedUrl);
+        uniqueResults.push(item);
+      }
+      if (uniqueResults.length >= maxResults) break;
+    }
+
+    setCachedSearch(cacheKey, uniqueResults);
+    return uniqueResults;
+  })();
+
+  inFlightSearches.set(cacheKey, searchPromise);
+  try {
+    return await searchPromise;
+  } finally {
+    inFlightSearches.delete(cacheKey);
+  }
 }
