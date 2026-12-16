@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { useAppContext } from "../context/AppContext";
 import { assets } from "../assets/assets";
-import moment from 'moment'
+import { formatRelativeTime } from "../utils/time";
 import toast from "react-hot-toast";
 
 const Sidebar = ({isMenuOpen,setIsMenuOpen}) => {
@@ -118,7 +118,7 @@ const Sidebar = ({isMenuOpen,setIsMenuOpen}) => {
           </p>
 
           <p className="text-xs text-gray-500 dark:text-[#B1A6C0]">
-            {moment(chat.updatedAt).fromNow()}
+            {formatRelativeTime(chat.updatedAt)}
           </p>
         </div>
 

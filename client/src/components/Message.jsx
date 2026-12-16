@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react'
+import React, { memo, useMemo, useState } from 'react'
 import { assets } from '../assets/assets'
-import moment from 'moment'
+import { formatRelativeTime } from '../utils/time'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import toast from 'react-hot-toast'
@@ -88,7 +88,7 @@ const extractDomain = (url) => {
 };
 
 // ChatGPT-style Code Block component
-const CodeBlock = ({ language, code }) => {
+const CodeBlock = memo(({ language, code }) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -155,11 +155,155 @@ const CodeBlock = ({ language, code }) => {
       </pre>
     </div>
   );
+});
+
+const REMARK_PLUGINS = [remarkGfm];
+
+const MARKDOWN_COMPONENTS = {
+  pre({ children }) {
+    return <>{children}</>;
+  },
+  code({ node, className, children, ...props }) {
+    const match = /language-(\w+)/.exec(className || '');
+    const isBlock = match || String(children).includes('\n');
+    if (isBlock) {
+      const codeString = String(children).replace(/\n$/, '');
+      return (
+        <CodeBlock
+          language={match ? match[1] : ''}
+          code={codeString}
+        />
+      );
+    }
+    return (
+      <code
+        className="px-1.5 py-0.5 mx-0.5 rounded-md text-[13.5px] font-mono bg-gray-100 dark:bg-gray-800 text-pink-600 dark:text-emerald-400 border border-gray-200/80 dark:border-gray-700/60 font-medium"
+        {...props}
+      >
+        {children}
+      </code>
+    );
+  },
+  table({ children }) {
+    return (
+      <div className="my-5 overflow-x-auto rounded-xl border border-gray-200 dark:border-gray-700/80 shadow-xs bg-white dark:bg-transparent">
+        <table className="min-w-full text-left text-sm border-collapse">
+          {children}
+        </table>
+      </div>
+    );
+  },
+  thead({ children }) {
+    return (
+      <thead className="bg-gray-50 dark:bg-gray-800/80 border-b border-gray-200 dark:border-gray-700">
+        {children}
+      </thead>
+    );
+  },
+  tbody({ children }) {
+    return (
+      <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
+        {children}
+      </tbody>
+    );
+  },
+  tr({ children }) {
+    return (
+      <tr className="hover:bg-gray-50/70 dark:hover:bg-gray-800/40 transition-colors">
+        {children}
+      </tr>
+    );
+  },
+  th({ children }) {
+    return (
+      <th className="px-4 py-2.5 font-semibold text-gray-900 dark:text-gray-100 text-xs tracking-wider uppercase">
+        {children}
+      </th>
+    );
+  },
+  td({ children }) {
+    return (
+      <td className="px-4 py-2.5 text-gray-700 dark:text-gray-300 leading-normal">
+        {children}
+      </td>
+    );
+  },
+  blockquote({ children }) {
+    return (
+      <blockquote className="border-l-4 border-emerald-500 pl-4 py-1.5 my-4 bg-emerald-50/40 dark:bg-emerald-950/20 rounded-r-md text-gray-700 dark:text-gray-300 italic">
+        {children}
+      </blockquote>
+    );
+  },
+  input({ type, checked, ...props }) {
+    if (type === 'checkbox') {
+      return (
+        <input
+          type="checkbox"
+          checked={checked}
+          readOnly
+          className="mr-2 rounded accent-emerald-500 cursor-default align-middle"
+          {...props}
+        />
+      );
+    }
+    return <input type={type} {...props} />;
+  },
+  a({ href, children }) {
+    const label = String(children || '').trim();
+    const isNumericCitation = /^\[?\d+\]?$/.test(label);
+    if (isNumericCitation) {
+      return (
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={`Open source: ${href}`}
+          className="inline-flex items-center justify-center px-1.5 py-0.5 mx-0.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300/80 dark:border-emerald-700/60 rounded-md hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors no-underline align-baseline cursor-pointer"
+        >
+          {label.replace(/^\[|\]$/g, '')}
+        </a>
+      );
+    }
+    return (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium inline-flex items-center gap-0.5"
+      >
+        <span>{children}</span>
+        <svg
+          width="11"
+          height="11"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="opacity-70 inline"
+        >
+          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+          <polyline points="15 3 21 3 21 9" />
+          <line x1="10" y1="14" x2="21" y2="3" />
+        </svg>
+      </a>
+    );
+  },
+  hr() {
+    return <hr className="my-6 border-gray-200 dark:border-gray-800" />;
+  },
 };
 
-const Message = ({ message }) => {
+const Message = memo(({ message }) => {
   const [copiedMessage, setCopiedMessage] = useState(false);
   const [showReasoning, setShowReasoning] = useState(false);
+
+  const formattedContent = useMemo(
+    () => formatMath(message.content),
+    [message.content]
+  );
 
   const handleCopyMessage = () => {
     navigator.clipboard.writeText(message.content);
@@ -202,10 +346,12 @@ const Message = ({ message }) => {
                 <img
                   src={message.content}
                   alt="Generated AI"
+                  loading="lazy"
+                  decoding="async"
                   className="w-full max-w-md mt-2 rounded-xl shadow-md"
                 />
                 <div className="flex justify-between items-center mt-1">
-                  <span className='text-xs text-gray-400'>{moment(message.timestamp).fromNow()}</span>
+                  <span className='text-xs text-gray-400'>{formatRelativeTime(message.timestamp)}</span>
                   <button 
                     onClick={() => {
                       const a = document.createElement('a');
@@ -324,152 +470,17 @@ const Message = ({ message }) => {
                 {/* Main Markdown Content formatted like ChatGPT */}
                 <div className="text-[15px] text-gray-800 dark:text-gray-200 markdown-content">
                   <Markdown
-                    remarkPlugins={[remarkGfm]}
-                    components={{
-                      pre({ children }) {
-                        return <>{children}</>;
-                      },
-                      code({ node, className, children, ...props }) {
-                        const match = /language-(\w+)/.exec(className || '');
-                        const isBlock = match || String(children).includes('\n');
-                        if (isBlock) {
-                          const codeString = String(children).replace(/\n$/, '');
-                          return (
-                            <CodeBlock
-                              language={match ? match[1] : ''}
-                              code={codeString}
-                            />
-                          );
-                        }
-                        return (
-                          <code
-                            className="px-1.5 py-0.5 mx-0.5 rounded-md text-[13.5px] font-mono bg-gray-100 dark:bg-gray-800 text-pink-600 dark:text-emerald-400 border border-gray-200/80 dark:border-gray-700/60 font-medium"
-                            {...props}
-                          >
-                            {children}
-                          </code>
-                        );
-                      },
-                      table({ children }) {
-                        return (
-                          <div className="my-5 overflow-x-auto rounded-xl border border-gray-200 dark:border-gray-700/80 shadow-xs bg-white dark:bg-transparent">
-                            <table className="min-w-full text-left text-sm border-collapse">
-                              {children}
-                            </table>
-                          </div>
-                        );
-                      },
-                      thead({ children }) {
-                        return (
-                          <thead className="bg-gray-50 dark:bg-gray-800/80 border-b border-gray-200 dark:border-gray-700">
-                            {children}
-                          </thead>
-                        );
-                      },
-                      tbody({ children }) {
-                        return (
-                          <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
-                            {children}
-                          </tbody>
-                        );
-                      },
-                      tr({ children }) {
-                        return (
-                          <tr className="hover:bg-gray-50/70 dark:hover:bg-gray-800/40 transition-colors">
-                            {children}
-                          </tr>
-                        );
-                      },
-                      th({ children }) {
-                        return (
-                          <th className="px-4 py-2.5 font-semibold text-gray-900 dark:text-gray-100 text-xs tracking-wider uppercase">
-                            {children}
-                          </th>
-                        );
-                      },
-                      td({ children }) {
-                        return (
-                          <td className="px-4 py-2.5 text-gray-700 dark:text-gray-300 leading-normal">
-                            {children}
-                          </td>
-                        );
-                      },
-                      blockquote({ children }) {
-                        return (
-                          <blockquote className="border-l-4 border-emerald-500 pl-4 py-1.5 my-4 bg-emerald-50/40 dark:bg-emerald-950/20 rounded-r-md text-gray-700 dark:text-gray-300 italic">
-                            {children}
-                          </blockquote>
-                        );
-                      },
-                      input({ type, checked, ...props }) {
-                        if (type === 'checkbox') {
-                          return (
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              readOnly
-                              className="mr-2 rounded accent-emerald-500 cursor-default align-middle"
-                              {...props}
-                            />
-                          );
-                        }
-                        return <input type={type} {...props} />;
-                      },
-                      a({ href, children }) {
-                        const label = String(children || '').trim();
-                        const isNumericCitation = /^\[?\d+\]?$/.test(label);
-                        if (isNumericCitation) {
-                          return (
-                            <a
-                              href={href}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              title={`Open source: ${href}`}
-                              className="inline-flex items-center justify-center px-1.5 py-0.5 mx-0.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300/80 dark:border-emerald-700/60 rounded-md hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors no-underline align-baseline cursor-pointer"
-                            >
-                              {label.replace(/^\[|\]$/g, '')}
-                            </a>
-                          );
-                        }
-                        return (
-                          <a
-                            href={href}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium inline-flex items-center gap-0.5"
-                          >
-                            <span>{children}</span>
-                            <svg
-                              width="11"
-                              height="11"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="2.5"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              className="opacity-70 inline"
-                            >
-                              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                              <polyline points="15 3 21 3 21 9" />
-                              <line x1="10" y1="14" x2="21" y2="3" />
-                            </svg>
-                          </a>
-                        );
-                      },
-                      hr() {
-                        return <hr className="my-6 border-gray-200 dark:border-gray-800" />;
-                      },
-                    }}
+                    remarkPlugins={REMARK_PLUGINS}
+                    components={MARKDOWN_COMPONENTS}
                   >
-                    {formatMath(message.content)}
+                    {formattedContent}
                   </Markdown>
                 </div>
 
                 {/* Bottom action bar */}
                 <div className="flex justify-between items-center mt-2 pt-1">
                   <div className="flex items-center gap-2">
-                    <span className='text-xs text-gray-400'>{moment(message.timestamp).fromNow()}</span>
+                    <span className='text-xs text-gray-400'>{formatRelativeTime(message.timestamp)}</span>
                     {message.isWebSearch && (
                       <span className="text-[11px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1 font-medium">
                         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -509,6 +520,6 @@ const Message = ({ message }) => {
       )}
     </div>
   )
-}
+});
 
 export default Message
