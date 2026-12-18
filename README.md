@@ -1,6 +1,12 @@
 # Thinkmate
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-mythinkmate.vercel.app-000000?style=for-the-badge&logo=vercel)](https://mythinkmate.vercel.app)
+[![CI](https://github.com/Shivamku19/Thinkmate/actions/workflows/ci.yml/badge.svg)](https://github.com/Shivamku19/Thinkmate/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](./LICENSE)
+
 Thinkmate is an AI-powered conversational assistant and creative platform. It offers an intelligent chat interface capable of rich markdown responses and a community space where users can explore published AI-generated content. With an integrated credits system, users can manage their usage and unlock advanced capabilities seamlessly.
+
+🔗 **Live App:** [https://mythinkmate.vercel.app](https://mythinkmate.vercel.app)
 
 ## 🚀 Features
 
@@ -127,7 +133,7 @@ Make sure you have [Node.js](https://nodejs.org/) and [MongoDB](https://www.mong
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/your-username/Thinkmate.git
+   git clone https://github.com/Shivamku19/Thinkmate.git
    cd Thinkmate
    ```
 
@@ -170,6 +176,18 @@ Make sure you have [Node.js](https://nodejs.org/) and [MongoDB](https://www.mong
 4. **Explore the App:**
    Open [http://localhost:5173](http://localhost:5173) in your browser to view the application.
 
+## 🧪 Running Tests
+
+Run the server unit tests locally:
+
+```bash
+cd server
+npm test
+```
+
 ## 🤝 Contributing
 Contributions, issues, and feature requests are welcome! Feel free to check the issues page if you want to contribute.
+
+## 📄 License
+This project is licensed under the [MIT License](./LICENSE).
 
