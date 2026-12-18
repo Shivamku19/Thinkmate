@@ -163,7 +163,7 @@ const MARKDOWN_COMPONENTS = {
   pre({ children }) {
     return <>{children}</>;
   },
-  code({ node, className, children, ...props }) {
+  code({ className, children, ...props }) {
     const match = /language-(\w+)/.exec(className || '');
     const isBlock = match || String(children).includes('\n');
     if (isBlock) {
